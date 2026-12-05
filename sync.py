@@ -26,9 +26,11 @@ import subprocess
 import sys
 import zipfile
 
+import capture_sessions
 import extract
 import flag
 import import_profile
+import inbox
 import ingest
 import policy
 import publish
@@ -160,12 +162,7 @@ def claude_memory_file(location):
 
 
 def pending_extraction(vault, model):
-    done = json.loads((ingest.STATE_DIR / "extraction.json").read_text()) \
-        if (ingest.STATE_DIR / "extraction.json").exists() else {}
-    return sum(1 for source, path in extract.latest_exports(vault) for c in ingest.read_export(source, path)
-               if not (done.get(c["id"], {}).get("source_hash") == c["hash"]
-                       and done.get(c["id"], {}).get("prompt_version") == extract.PROMPT_VERSION
-                       and done.get(c["id"], {}).get("model") == model))
+    return len(extract.pending(vault, model))
 
 
 def lms(*args):
@@ -216,6 +213,9 @@ def main():
     print("\n== import")
     ingest.run(exports, args.vault)
 
+    print("\n== local sessions (Claude Code, Codex)")
+    capture_sessions.run(args.vault)
+
     pending = pending_extraction(args.vault, args.model)
     extraction = "skipped"
     if pending and not args.no_extract:
@@ -233,6 +233,9 @@ def main():
     claude_path = dict(exports).get("claude")
     import_profile.run(args.vault, claude_memory_file(claude_path) if claude_path else None)
 
+    print("\n== memories saved through MCP")
+    inbox.run(args.vault)
+
     print("\n== flag")
     flag.run(args.vault / "03-Memories", flag.load_rules())
     print("\n== policy")
@@ -243,8 +246,9 @@ def main():
 
     print("\n== status")
     rows = status.provider_status(args.vault)
-    policy.write_report(args.vault, "Sync Status.md", status.render(rows))
-    for row in rows:
+    sessions = status.session_status(args.vault)
+    policy.write_report(args.vault, "Sync Status.md", status.render(rows, sessions=sessions))
+    for row in rows + sessions:
         print(f"{row['source']}: {row.get('conversations', 0)} conversations, newest {row.get('newest_activity', '-')}, "
               f"{row.get('pending_extraction', '-')} pending, {row.get('published', 0)} published")
     RUNS.parent.mkdir(parents=True, exist_ok=True)

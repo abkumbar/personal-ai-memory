@@ -2,7 +2,10 @@
 """Idempotently import Claude, Grok and ChatGPT exports into the Obsidian vault.
 
 Guarantees:
-- One note per conversation, found by `source_id` so renamed or moved notes still match.
+- One note per conversation, found by `source` + `source_id` so renamed or moved notes still match.
+- Change is decided by `content_hash` (IDs, senders, times, visible text), so the same chat in a
+  different JSON shape is "unchanged". An older version never replaces a newer one.
+- state/manifest.json is version 2, keyed by `source:id`. Older manifests: run --migrate-manifest.
 - Existing properties are never changed, except import-owned ones when an export changes.
 - A note body is only rewritten if it still matches what the importer last wrote.
   Otherwise the new render goes to state/conflicts/ and the note is left alone.
@@ -89,7 +92,19 @@ FIELDS = {
     "claude": ("uuid", "name", "created_at", "updated_at"),
     "grok": ("id", "title", "create_time", "modify_time"),
     "chatgpt": ("conversation_id", "title", "create_time", "update_time"),
+    "claude_code": ("id", "title", "created", "updated"),
+    "codex": ("id", "title", "created", "updated"),
 }
+# Local sessions arrive as folders of normalized snapshots written by capture_sessions.py.
+# Their messages use the same fields as Grok's (_id, sender, create_time, message).
+SESSION_SOURCES = ("claude_code", "codex")
+PULL_SOURCES = ("chatgpt", "claude")  # Pulled through your browser by browser_pull/.
+PULL_STATE = "pull_last.json"
+
+
+def pull_folder(vault, source):
+    """One raw conversation per file, as the web app returned it: 01-Raw-Exports/pulls/<source>/."""
+    return vault / "01-Raw-Exports" / "pulls" / source
 
 
 def load_json(path):
@@ -143,8 +158,23 @@ def chatgpt_messages(chat):
     return messages
 
 
+def read_pull(source, folder):
+    """Read pulled conversations. They have the same shape as one record of the official export."""
+    conversations = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        chat = load_json(path)
+        messages = chatgpt_messages(chat) if source == "chatgpt" else chat["chat_messages"]
+        conversations.append(make_conversation(source, chat, messages))
+    return conversations
+
+
 def read_export(source, path):
     conversations = []
+    if source in SESSION_SOURCES:
+        for snapshot in sorted(path.glob("*.json")) if path.is_dir() else [path]:
+            data = load_json(snapshot)
+            conversations.append(make_conversation(source, data, data["messages"]))
+        return conversations
     if source == "chatgpt":
         for shard in chatgpt_shards(path):
             for chat in load_json(shard):
@@ -169,13 +199,37 @@ def make_conversation(source, chat, messages):
     return {
         "source": source,
         "id": chat_id,
+        "key": conversation_key(source, chat_id),
         "title": chat[title_key] or "Untitled",
         "created": parse_time(chat.get(created_key)),
         "updated": parse_time(chat.get(updated_key)),
         "messages": messages,
         "hash": sha(json.dumps([chat, messages], sort_keys=True, ensure_ascii=False)),
+        "content_hash": content_hash(source, messages),
         "filename": f"{source}-{sha(chat_id)}.md",
     }
+
+
+def conversation_key(source, chat_id):
+    """Manifest key. IDs are only unique within one source."""
+    return f"{source}:{chat_id}"
+
+
+def content_hash(source, messages):
+    """Hash of what was said, independent of the JSON shape it arrived in.
+
+    An official export and a browser pull of the same conversation differ in raw fields,
+    so `hash` differs, but they agree on message IDs, senders, times and visible text.
+    """
+    claude = source == "claude"
+    rows = []
+    for message in messages:
+        sent = parse_time(message.get("created_at" if claude else "create_time"))
+        rows.append([message.get("uuid" if claude else "_id"),
+                     (message.get("sender") or "").casefold(),
+                     iso(sent),
+                     (claude_text(message) if claude else message.get("message")) or ""])
+    return sha(json.dumps(rows, ensure_ascii=False))
 
 
 # --- Rendering -------------------------------------------------------------
@@ -376,15 +430,27 @@ def write_atomic(path, content):
         raise
 
 
+def note_identity(lines, path):
+    """Return (source, source_id) from a note's frontmatter, or None."""
+    values = {}
+    for line in lines or []:
+        match = re.match(r"(source|source_id):\s*(.+?)\s*$", line)
+        if match and match.group(1) not in values:
+            values[match.group(1)] = match.group(2).strip("\"'")
+    if "source_id" not in values:
+        return None
+    source = values.get("source") or path.name.split("-", 1)[0]
+    return source, values["source_id"]
+
+
 def index_notes(folder):
+    """Map conversation_key(source, source_id) to the note's path."""
     found = {}
     for path in folder.rglob("*.md"):
         lines, _ = split_note(path.read_text(encoding="utf-8"))
-        for line in lines or []:
-            match = re.match(r"source_id:\s*(.+?)\s*$", line)
-            if match:
-                found[match.group(1).strip("\"'")] = path
-                break
+        identity = note_identity(lines, path)
+        if identity:
+            found[conversation_key(*identity)] = path
     return found
 
 
@@ -426,20 +492,102 @@ def write_conflict(state_dir, conversation, body):
     path.chmod(0o600)
 
 
+def stamp_entry(entry, conversation, via, now):
+    """Refresh the descriptive fields of a manifest entry. Hash fields are set by the caller."""
+    entry = dict(entry)
+    entry.update(source=conversation["source"], id=conversation["id"],
+                 message_count=len(conversation["messages"]))
+    entry["updated_at"] = iso(conversation["updated"]) if conversation["updated"] else entry.get("updated_at")
+    entry["via"] = via
+    entry.setdefault("first_seen", now)
+    entry["last_seen"] = {**entry.get("last_seen", {}), via: now}
+    return entry
+
+
+def seen(entry, via, now):
+    return {**entry, "last_seen": {**entry.get("last_seen", {}), via: now}}
+
+
+def has_changed(entry, conversation, via):
+    """Content decides for every capture path. Exports also re-render when their raw record
+    changed, so export-only fields (attachments, thinking, tool calls) stay current."""
+    if entry.get("content_hash") is None:  # Entry from before content hashes existed.
+        return entry.get("source_hash") != conversation["hash"]
+    if entry["content_hash"] != conversation["content_hash"]:
+        return True
+    return via == "export" and entry.get("source_hash") != conversation["hash"]
+
+
+def is_older(entry, conversation):
+    known = parse_time(entry.get("updated_at"))
+    return bool(known and conversation["updated"] and conversation["updated"] < known)
+
+
+def is_newer(entry, conversation):
+    known = parse_time(entry.get("updated_at"))
+    return bool(conversation["updated"] and (known is None or conversation["updated"] > known))
+
+
+def pull_started(state_dir):
+    """{source: datetime of the first browser pull}, from state/pull_last.json."""
+    path = state_dir / PULL_STATE
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    return {source: parse_time(info.get("first_pull")) for source, info in data.items()
+            if isinstance(info, dict) and info.get("first_pull")}
+
+
+def pull_check(entry, conversation):
+    """How a provisional pull compared with the export that followed it."""
+    if entry.get("content_hash") == conversation["content_hash"]:
+        return "match"
+    pulled = parse_time(entry.get("updated_at"))
+    if pulled and conversation["updated"] and conversation["updated"] > pulled:
+        return "behind"  # The chat continued after the pull. Expected.
+    return "mismatch"  # Same version, different content: a pull reader bug worth a look.
+
+
+def with_fidelity(entry, via, status, previous):
+    """Exports and local files are authoritative. A pull is provisional until an export agrees."""
+    entry = dict(entry)
+    if via != "pull":
+        entry["fidelity"] = "authoritative"
+    elif status in ("created", "updated"):
+        entry["fidelity"] = "provisional"
+    if via == "export" and previous and previous.get("fidelity") == "provisional":
+        entry["pull_check"] = previous["pull_check_result"]
+    return entry
+
+
 def sync_conversation(conversation, source_file, folder, notes, manifest, state_dir,
-                      upgrade_bodies, dry_run):
-    chat_id = conversation["id"]
-    entry = manifest.get(chat_id)
-    path = notes.get(chat_id)
+                      upgrade_bodies, dry_run, via="export", now=None, pull_started=None):
+    """`pull_started` is when browser pulls began for this source. An export that brings a
+    conversation updated after that, which no pull saw, marks it missed_by_pull."""
+    key = conversation["key"]
+    now = now or iso(datetime.now(timezone.utc))
+    entry = manifest.get(key)
+    path = notes.get(key)
+    previous = None
+    if entry and via == "export" and entry.get("fidelity") == "provisional":
+        previous = {"fidelity": "provisional", "pull_check_result": pull_check(entry, conversation)}
 
     if path is None:
         if entry:
+            if not dry_run:
+                manifest[key] = with_fidelity(seen(entry, via, now), via, "missing", previous)
             return "missing (deleted by user, not recreated)"
         content = new_note(conversation, source_file)
         if not dry_run:
             write_atomic(folder / conversation["filename"], content)
-            manifest[chat_id] = {"source_hash": conversation["hash"], "render": FULL_RENDER,
-                                 "body_hash": sha(normalized(render_body(conversation, FULL_RENDER)))}
+            entry = stamp_entry({
+                "source_hash": conversation["hash"], "content_hash": conversation["content_hash"],
+                "render": FULL_RENDER,
+                "body_hash": sha(normalized(render_body(conversation, FULL_RENDER)))},
+                conversation, via, now)
+            missed = (via == "export" and pull_started and conversation["updated"]
+                      and conversation["updated"] >= pull_started)
+            if missed:
+                entry["missed_by_pull"] = now
+            manifest[key] = with_fidelity(entry, via, "created", None)
         return "created"
 
     original = path.read_text(encoding="utf-8")
@@ -452,10 +600,20 @@ def sync_conversation(conversation, source_file, folder, notes, manifest, state_
         render = next((r for r in (LEGACY_RENDER, FULL_RENDER)
                        if normalized(render_body(conversation, r)) == normalized(body)), None)
         entry = {"source_hash": conversation["hash"] if render else None,
+                 "content_hash": conversation["content_hash"] if render else None,
                  "render": render, "body_hash": body_hash if render else None}
 
-    wants_render = (entry["source_hash"] != conversation["hash"]
-                    or (upgrade_bodies and entry["render"] != FULL_RENDER))
+    changed = has_changed(entry, conversation, via)
+    if changed and is_older(entry, conversation):
+        if not dry_run:  # Never replace a newer version with an older one.
+            manifest[key] = seen(entry, via, now)
+        return "older than imported version (skipped)"
+    if changed and via == "pull" and entry.get("fidelity") == "authoritative" and not is_newer(entry, conversation):
+        if not dry_run:  # A pull of the same version never overrides what an export said.
+            manifest[key] = seen(entry, via, now)
+        return "export already has this version (pull skipped)"
+
+    wants_render = changed or (upgrade_bodies and entry["render"] != FULL_RENDER)
     status = "unchanged"
     updated_lines = add_missing(lines, default_properties(conversation))
     updated_body = body
@@ -465,13 +623,17 @@ def sync_conversation(conversation, source_file, folder, notes, manifest, state_
         if entry["body_hash"] == body_hash:
             updated_body = "\n" + full + "\n"
             updated_lines = set_keys(updated_lines, owned_properties(conversation, source_file))
-            entry = {"source_hash": conversation["hash"], "render": FULL_RENDER,
+            entry = {**entry, "source_hash": conversation["hash"],
+                     "content_hash": conversation["content_hash"], "render": FULL_RENDER,
                      "body_hash": sha(normalized(full))}
             status = "updated"
         else:
             status = "conflict (note edited, new version saved to state/conflicts)"
             if not dry_run:
                 write_conflict(state_dir, conversation, full)
+    elif entry.get("content_hash") is None:
+        # Unchanged since the last import, so the current content is what the note shows.
+        entry = {**entry, "content_hash": conversation["content_hash"]}
 
     result = join_note(updated_lines, updated_body)
     if status == "unchanged" and result != original:
@@ -479,28 +641,99 @@ def sync_conversation(conversation, source_file, folder, notes, manifest, state_
     if not dry_run:
         if result != original:
             write_atomic(path, result)
-        manifest[chat_id] = entry
+        manifest[key] = with_fidelity(stamp_entry(entry, conversation, via, now), via, status, previous)
     return status
 
 
+MANIFEST_VERSION = 2
+
+
 def load_manifest(path):
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    """Return the conversations dict, keyed by conversation_key()."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("version") != MANIFEST_VERSION:
+        raise SystemExit(f"{path} is an older manifest format. Run: python3 ingest.py --migrate-manifest")
+    return data["conversations"]
 
 
-def run(exports, vault, state_dir=STATE_DIR, upgrade_bodies=False, dry_run=False):
+def raw_export_ids(vault):
+    """Conversation IDs per source in every archived raw export."""
+    found = {}
+    root = vault / "01-Raw-Exports"
+    for source in FIELDS:
+        for path in sorted((root / source).iterdir()) if (root / source).is_dir() else []:
+            for conversation in read_export(source, path):
+                found.setdefault(conversation["id"], set()).add(source)
+    return found
+
+
+def migrate_manifest(old, vault):
+    """Turn a v1 manifest (keyed by bare ID) into v2 entries keyed by source:ID.
+
+    The source comes from the conversation's note, or, for notes you deleted, from the
+    archived raw exports. Returns (conversations, unresolved IDs).
+    """
+    from_notes = {}
+    for path in (vault / "02-Conversations").rglob("*.md"):
+        identity = note_identity(split_note(path.read_text(encoding="utf-8"))[0], path)
+        if identity:
+            from_notes.setdefault(identity[1], set()).add(identity[0])
+    from_exports = raw_export_ids(vault)
+    migrated, unresolved = {}, []
+    for chat_id, entry in old.items():
+        sources = from_notes.get(chat_id) or from_exports.get(chat_id) or set()
+        if len(sources) != 1:
+            unresolved.append(chat_id)
+            continue
+        source = next(iter(sources))
+        migrated[conversation_key(source, chat_id)] = {
+            **entry, "source": source, "id": chat_id, "content_hash": None}
+    return migrated, unresolved
+
+
+def run_migration(vault, state_dir=STATE_DIR, dry_run=False):
+    path = state_dir / "manifest.json"
+    if not path.exists():
+        raise SystemExit(f"No manifest at {path}.")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("version") == MANIFEST_VERSION:
+        print("Manifest is already version 2.")
+        return 0
+    migrated, unresolved = migrate_manifest(data, vault)
+    for chat_id in unresolved:
+        print(f"UNRESOLVED {chat_id}: no single source in notes or raw exports", file=sys.stderr)
+    print(f"{'[dry run] ' if dry_run else ''}{len(migrated)} entries migrated, "
+          f"{len(unresolved)} unresolved", flush=True)
+    if unresolved:
+        raise SystemExit("Nothing was written. Resolve the IDs above first.")
+    if not dry_run:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        shutil.copyfile(path, state_dir / f"manifest.v1.{stamp}.json")
+        write_atomic_manifest(path, migrated)
+    return 0
+
+
+def run(exports, vault, state_dir=STATE_DIR, upgrade_bodies=False, dry_run=False, via="export"):
+    """`via` names the capture path: "export" for official exports, "local" for session
+    snapshots, "pull" for provisional copies from the browser (each path is a pull folder)."""
     folder = vault / "02-Conversations"
     if not folder.is_dir():
         raise SystemExit(f"Not a vault with 02-Conversations: {vault}")
 
     # Parse everything first so a malformed export writes nothing.
-    parsed = [(source, path, read_export(source, path)) for source, path in exports]
-    ids = [c["id"] for _, _, conversations in parsed for c in conversations]
-    if len(ids) != len(set(ids)):
-        raise SystemExit("Duplicate conversation IDs across exports. Nothing was written.")
+    reader = read_pull if via == "pull" else read_export
+    parsed = [(source, path, reader(source, path)) for source, path in exports]
+    keys = [c["key"] for _, _, conversations in parsed for c in conversations]
+    if len(keys) != len(set(keys)):
+        raise SystemExit("Duplicate conversation IDs within a source. Nothing was written.")
 
     manifest_path = state_dir / "manifest.json"
     manifest = load_manifest(manifest_path)
     notes = index_notes(folder)
+    now = iso(datetime.now(timezone.utc))
+    started = pull_started(state_dir) if via == "export" else {}
     counts = Counter()
     conflicts = []
     if not dry_run:
@@ -509,10 +742,12 @@ def run(exports, vault, state_dir=STATE_DIR, upgrade_bodies=False, dry_run=False
 
     try:
         for source, path, conversations in parsed:
-            print(f"{source} raw export: {archive_export(path, source, vault, dry_run)}")
+            if via == "export":  # Session snapshots and pulls already live in the vault.
+                print(f"{source} raw export: {archive_export(path, source, vault, dry_run)}")
             for conversation in conversations:
                 status = sync_conversation(conversation, path.name, folder, notes, manifest,
-                                           state_dir, upgrade_bodies, dry_run)
+                                           state_dir, upgrade_bodies, dry_run, via=via, now=now,
+                                           pull_started=started.get(source))
                 counts[source, status] += 1
                 if status.startswith("conflict"):
                     conflicts.append(f"{conversation['filename']}: {status}")
@@ -528,8 +763,9 @@ def run(exports, vault, state_dir=STATE_DIR, upgrade_bodies=False, dry_run=False
     return counts
 
 
-def write_atomic_manifest(path, manifest):
-    write_atomic(path, json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+def write_atomic_manifest(path, conversations):
+    data = {"version": MANIFEST_VERSION, "conversations": conversations}
+    write_atomic(path, json.dumps(data, indent=1, sort_keys=True) + "\n")
 
 
 def main():
@@ -542,7 +778,11 @@ def main():
     parser.add_argument("--upgrade-bodies", action="store_true",
                         help="rewrite unedited notes to include attachments, thinking and tool content")
     parser.add_argument("--dry-run", action="store_true", help="report without writing")
+    parser.add_argument("--migrate-manifest", action="store_true",
+                        help="convert state/manifest.json to version 2 (keyed by source:id), then exit")
     args = parser.parse_args()
+    if args.migrate_manifest:
+        return run_migration(args.vault, dry_run=args.dry_run)
     exports = [(s, p) for s, p in (("claude", args.claude), ("grok", args.grok),
                                     ("chatgpt", args.chatgpt)) if p]
     if not exports:

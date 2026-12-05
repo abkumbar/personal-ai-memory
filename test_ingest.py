@@ -101,7 +101,7 @@ class IngestTest(unittest.TestCase):
         self.run_import()
         path = self.note()
         text = path.read_text(encoding="utf-8").replace("access: private", "access: approved")
-        text = text.replace("project:\n", "project: Lighthouse\n").replace('title: "Original title"', "title: Mine")
+        text = text.replace("project:\n", "project: Monogram\n").replace('title: "Original title"', "title: Mine")
         path.write_text(text, encoding="utf-8")
         changed = claude_chat()
         changed["updated_at"] = "2026-03-01T00:00:00Z"
@@ -113,7 +113,7 @@ class IngestTest(unittest.TestCase):
         counts = self.run_import()
         result = path.read_text(encoding="utf-8")
         self.assertEqual(counts["claude", "updated"], 1)
-        for expected in ("access: approved", "project: Lighthouse", "title: Mine", "more", "message_count: 3"):
+        for expected in ("access: approved", "project: Monogram", "title: Mine", "more", "message_count: 3"):
             self.assertIn(expected, result)
 
     def test_edited_body_is_not_overwritten(self):
@@ -169,6 +169,101 @@ class IngestTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.run_import()
         self.assertEqual(list(self.folder.iterdir()), [])
+
+
+    def manifest(self):
+        return json.loads((self.state / "manifest.json").read_text(encoding="utf-8"))
+
+    def test_manifest_is_v2_keyed_by_source(self):
+        self.run_import()
+        data = self.manifest()
+        self.assertEqual(data["version"], 2)
+        entry = data["conversations"]["claude:abc-1"]
+        self.assertEqual((entry["source"], entry["id"], entry["via"], entry["message_count"]),
+                         ("claude", "abc-1", "export", 2))
+        self.assertIn("export", entry["last_seen"])
+        self.assertIn("grok:g1", data["conversations"])
+
+    def test_same_chat_in_another_json_shape_is_unchanged(self):
+        self.run_import()
+        before = self.note().read_bytes()
+        reshaped = claude_chat()
+        reshaped["extra_api_field"] = {"model": "whatever"}
+        for message in reshaped["chat_messages"]:
+            message["index"] = 7
+            message["attachments"] = []  # A pull may omit export-only details.
+        pulls = ingest.pull_folder(self.vault, "claude")
+        pulls.mkdir(parents=True)
+        (pulls / "one.json").write_text(json.dumps(reshaped), encoding="utf-8")
+        counts = ingest.run([("claude", pulls)], self.vault, state_dir=self.state, via="pull")
+        self.assertEqual(counts["claude", "unchanged"], 1)
+        self.assertEqual(before, self.note().read_bytes())
+
+    def test_export_only_change_still_rerenders_for_exports(self):
+        self.run_import()
+        changed = claude_chat()
+        changed["chat_messages"][0]["attachments"][0]["extracted_content"] = "new attached words"
+        self.export(changed)
+        counts = self.run_import()
+        self.assertEqual(counts["claude", "updated"], 1)
+        self.assertIn("new attached words", self.note().read_text(encoding="utf-8"))
+
+    def test_older_version_never_replaces_newer(self):
+        newer = claude_chat()
+        newer["updated_at"] = "2026-05-01T00:00:00Z"
+        newer["chat_messages"][1]["content"][1]["text"] = "newest answer"
+        self.export(newer)
+        self.run_import()
+        self.export(claude_chat())  # Older export, different content.
+        counts = self.run_import()
+        self.assertEqual(counts["claude", "older than imported version (skipped)"], 1)
+        self.assertIn("newest answer", self.note().read_text(encoding="utf-8"))
+
+    def test_same_id_in_two_sources_gets_two_notes(self):
+        grok = copy.deepcopy(GROK)
+        grok["conversations"][0]["conversation"]["id"] = "abc-1"
+        self.grok_path.write_text(json.dumps(grok), encoding="utf-8")
+        self.run_import()
+        self.assertEqual(set(self.manifest()["conversations"]), {"claude:abc-1", "grok:abc-1"})
+        self.assertEqual(len(list(self.folder.glob("*.md"))), 2)
+
+    def write_v1_manifest(self, entries):
+        self.state.mkdir(exist_ok=True)
+        (self.state / "manifest.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    def test_v1_manifest_is_refused_until_migrated(self):
+        self.write_v1_manifest({})
+        with self.assertRaises(SystemExit) as raised:
+            self.run_import()
+        self.assertIn("--migrate-manifest", str(raised.exception))
+
+    def test_migration_keeps_deleted_notes_deleted_and_backfills_content_hash(self):
+        self.run_import()
+        v2 = self.manifest()["conversations"]
+        v1 = {entry["id"]: {k: entry[k] for k in ("source_hash", "render", "body_hash")}
+              for entry in v2.values()}
+        self.note("grok").unlink()  # Its source must come from the archived raw export.
+        self.write_v1_manifest(v1)
+        ingest.run_migration(self.vault, state_dir=self.state)
+        migrated = self.manifest()["conversations"]
+        self.assertEqual(set(migrated), {"claude:abc-1", "grok:g1"})
+        self.assertIsNone(migrated["claude:abc-1"]["content_hash"])
+        self.assertEqual(len(list(self.state.glob("manifest.v1.*.json"))), 1)
+        before = self.note().read_bytes()
+        counts = self.run_import()
+        self.assertEqual(counts["claude", "unchanged"], 1)
+        self.assertEqual(counts["grok", "missing (deleted by user, not recreated)"], 1)
+        self.assertEqual(before, self.note().read_bytes())
+        self.assertEqual(self.manifest()["conversations"]["claude:abc-1"]["content_hash"],
+                         ingest.read_export("claude", self.claude_path)[0]["content_hash"])
+
+    def test_migration_with_unknown_id_writes_nothing(self):
+        self.run_import()
+        self.write_v1_manifest({"nowhere": {"source_hash": "x", "render": 2, "body_hash": "y"}})
+        before = (self.state / "manifest.json").read_bytes()
+        with self.assertRaises(SystemExit):
+            ingest.run_migration(self.vault, state_dir=self.state)
+        self.assertEqual(before, (self.state / "manifest.json").read_bytes())
 
 
 if __name__ == "__main__":

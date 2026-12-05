@@ -128,12 +128,106 @@ class ExtractTest(unittest.TestCase):
         path.write_text(path.read_text(encoding="utf-8") + "\nReviewed.\n", encoding="utf-8")
         changed = chat()
         changed["chat_messages"].append(msg("m3", "human", "One more thought about it all."))
-        for archived in (self.vault / "01-Raw-Exports" / "claude").glob("*.json"):
-            archived.chmod(0o600)
-            archived.write_text(json.dumps([changed]), encoding="utf-8")
+        self.replace_export(changed)
         stats = self.extract(FakeModel([memory()]))
+        self.assertEqual(stats["conversations processed (incremental)"], 1)
+        self.assertEqual(stats["rejected: cites already-extracted message"], 1)
+        self.assertIn("Reviewed.", path.read_text(encoding="utf-8"))
+
+    def test_full_reextract_keeps_existing_memory(self):
+        self.extract(FakeModel([memory()]))
+        path = self.notes()[0]
+        path.write_text(path.read_text(encoding="utf-8") + "\nReviewed.\n", encoding="utf-8")
+        changed = chat()
+        changed["chat_messages"][2]["content"][0]["text"] = "Actually, no Kubernetes."
+        self.replace_export(changed)
+        stats = self.extract(FakeModel([memory()]))
+        self.assertEqual(stats["conversations processed (full)"], 1)
         self.assertEqual(stats["already existed"], 1)
         self.assertIn("Reviewed.", path.read_text(encoding="utf-8"))
+
+    def replace_export(self, conversation):
+        for archived in (self.vault / "01-Raw-Exports" / "claude").glob("*.json"):
+            archived.chmod(0o600)
+            archived.write_text(json.dumps([conversation]), encoding="utf-8")
+
+    def saved_state(self):
+        return json.loads((self.state / "extraction.json").read_text(encoding="utf-8"))
+
+    def grown(self):
+        changed = chat()
+        changed["updated_at"] = "2026-05-02T00:00:00Z"
+        changed["chat_messages"].append(msg("m3", "human", "I will also hire a Rust contractor next month."))
+        return changed
+
+    def test_grown_conversation_sends_only_new_messages_plus_context(self):
+        self.extract(FakeModel([memory()]))
+        self.replace_export(self.grown())
+        model = FakeModel([memory(message=3, quote="hire a Rust contractor next month", title="Hire")])
+        stats = self.extract(model)
+        self.assertEqual(stats["conversations processed (incremental)"], 1)
+        self.assertEqual(len(model.calls), 1)
+        prompt = model.calls[0]
+        self.assertIn("[Message 3 | USER]", prompt)
+        self.assertIn("[Message 2 | USER]", prompt)  # Context.
+        self.assertNotIn("[Message 0 | USER]", prompt)  # Older than the context window.
+        entry = self.saved_state()["conversations"]["claude:conv-1"]
+        self.assertEqual(entry["watermark"], 4)
+        self.assertEqual(len(entry["memory_ids"]), 2)  # Old memory kept, new one added.
+        self.assertEqual(len(self.notes()), 2)
+
+    def test_same_content_in_new_json_shape_is_skipped(self):
+        self.extract(FakeModel([memory()]))
+        reshaped = chat()
+        reshaped["extra_api_field"] = 1
+        reshaped["chat_messages"][0]["attachments"] = [{"file_name": "x", "extracted_content": "y"}]
+        self.replace_export(reshaped)
+        model = FakeModel([memory()])
+        stats = self.extract(model)
+        self.assertEqual(model.calls, [])
+        self.assertEqual(stats["conversations skipped (already extracted)"], 1)
+
+    def test_pending_reports_mode(self):
+        self.extract(FakeModel([memory()]))
+        self.assertEqual(extract.pending(self.vault, "fake", state_dir=self.state), [])
+        self.replace_export(self.grown())
+        self.assertEqual([mode for _, mode in extract.pending(self.vault, "fake", state_dir=self.state)],
+                         ["incremental"])
+        self.assertEqual([mode for _, mode in extract.pending(self.vault, "other-model", state_dir=self.state)],
+                         ["full"])
+
+    def write_v1_state(self, entries):
+        (self.state / "extraction.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    def test_v1_state_is_refused_until_migrated(self):
+        self.write_v1_state({})
+        with self.assertRaises(SystemExit) as raised:
+            self.extract(FakeModel([]))
+        self.assertIn("--migrate-state", str(raised.exception))
+
+    def test_migrated_entry_is_skipped_then_backfilled_and_grows_incrementally(self):
+        conversation = ingest.read_export("claude", self.export)[0]
+        self.write_v1_state({"conv-1": {"source_hash": conversation["hash"], "prompt_version": 1,
+                                        "model": "fake", "memory_ids": ["mem-old"], "at": "x"}})
+        extract.run_migration(state_dir=self.state)
+        self.assertEqual(len(list(self.state.glob("extraction.v1.*.json"))), 1)
+        model = FakeModel([memory()])
+        stats = self.extract(model)
+        self.assertEqual(model.calls, [])
+        self.assertEqual(stats["conversations skipped (already extracted)"], 1)
+        entry = self.saved_state()["conversations"]["claude:conv-1"]
+        self.assertEqual((entry["watermark"], entry["content_hash"], entry["memory_ids"]),
+                         (3, conversation["content_hash"], ["mem-old"]))
+        self.replace_export(self.grown())
+        stats = self.extract(FakeModel([]))
+        self.assertEqual(stats["conversations processed (incremental)"], 1)
+
+    def test_migration_with_unknown_id_writes_nothing(self):
+        self.write_v1_state({"nowhere": {"source_hash": "x"}})
+        before = (self.state / "extraction.json").read_bytes()
+        with self.assertRaises(SystemExit):
+            extract.run_migration(state_dir=self.state)
+        self.assertEqual(before, (self.state / "extraction.json").read_bytes())
 
     def test_revision_links_within_response(self):
         self.extract(FakeModel([

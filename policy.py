@@ -10,6 +10,8 @@ Each memory gets one outcome: approve, private, or review.
 - A flag blocks approval unless the rule lists it in allow_flags. Flags in
   never_auto_approve_flags can never be allowed.
 - Only attributions in auto_approve_attribution are auto-approved; others go to review.
+- Memories saved through MCP save_memory (`origin: mcp_save`, in 03-Memories/_inbox) always go to
+  review, whatever the rules say. Approve them by hand.
 - Keyword flags are refreshed before deciding.
 - Notes the policy manages get `policy_outcome` (approve/private/review) and `policy_reason`, so
   the Pending Review view can show only what needs a decision. Notes it does not manage
@@ -44,7 +46,9 @@ import ingest
 
 POLICY_PATH = Path(__file__).resolve().parent / "approval_policy.json"
 # Extraction origins plus memories recorded by a provider (Claude/ChatGPT saved memory).
-ATTRIBUTIONS = list(extract.ORIGINS) + ["provider_memory"]
+ATTRIBUTIONS = list(extract.ORIGINS) + ["provider_memory", "mcp_saved"]
+NEVER_AUTO_ORIGINS = {"mcp_save"}  # Saved by an assistant on request: a person must approve.
+INBOX = "_inbox"
 REPORTS = "05-Reports"
 ACTIONS = ("approve", "private", "review")
 RANK = {"approve": 0, "review": 1, "private": 2}
@@ -146,6 +150,8 @@ def rule_matches(policy, rule, memory):
 
 def decide(policy, memory):
     """Return (outcome, rule id or reason)."""
+    if memory.get("origin") in NEVER_AUTO_ORIGINS:
+        return "review", f"{memory['origin']} (approve by hand)"
     matched = [r for r in policy["rules"] if rule_matches(policy, r, memory)]
     candidates = []
     for rule in matched:
@@ -220,6 +226,7 @@ def read_memory(lines, body, conv_projects=None):
         "project_from": "memory" if own else ("conversation" if inherited else ""),
         "category": value(lines, "category"),
         "attribution": value(lines, "attribution"), "subject": value(lines, "subject"),
+        "origin": value(lines, "origin"),
         "flags": set(flag.read_list(lines, "flags")[0]), "access": value(lines, "access"),
         "approved_by": value(lines, "approved_by"), "approved_hash": value(lines, "approved_hash"),
         "hash": content_hash(lines, body),
@@ -267,7 +274,8 @@ def plan_note(text, policy, keyword_rules, conv_projects=None):
 # --- Commands ---------------------------------------------------------------
 
 def memory_notes(vault):
-    for path in sorted((vault / "03-Memories").glob("*.md")):
+    folder = vault / "03-Memories"
+    for path in sorted(folder.glob("*.md")) + sorted((folder / INBOX).glob("*.md")):
         text = path.read_text(encoding="utf-8")
         lines, _ = ingest.split_note(text)
         if lines and "type: memory" in lines:

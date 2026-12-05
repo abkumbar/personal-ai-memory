@@ -70,7 +70,8 @@ def render_published(record):
     lines = ["---"] + [f"{k}: {ingest.scalar(record[k])}" for k in keys if record[k]]
     lines.append(f"source_message_ids: {json.dumps(record['source_message_ids'])}")
     said_by = {"ai_suggested": "AI suggestion",
-               "provider_memory": "Recorded by the provider from the user's chats"}.get(
+               "provider_memory": "Recorded by the provider from the user's chats",
+               "mcp_saved": "Saved by an assistant at the user's request, approved by the user"}.get(
         record["attribution"], "Stated by the user")
     return "\n".join(lines + ["---", "", f"# {record['title']}", "",
                               record["statement"], "", f"*{said_by}.*", ""])
@@ -230,7 +231,8 @@ class Publisher:
 
 
 def signature(vault):
-    paths = list((vault / "03-Memories").glob("*.md")) + list((vault / "02-Conversations").rglob("*.md"))
+    paths = (list((vault / "03-Memories").glob("*.md")) + list((vault / "03-Memories" / policy.INBOX).glob("*.md"))
+             + list((vault / "02-Conversations").rglob("*.md")))
     return len(paths), max((p.stat().st_mtime for p in paths), default=0)
 
 
